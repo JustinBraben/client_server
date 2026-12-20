@@ -3,7 +3,7 @@ Basic client server in zig
 
 # Usage
 
-You will need zig `0.15.2`
+You will need zig `0.17.1`
 
 ## Unit tests (protocol parsing logic)
 `zig build test`

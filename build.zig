@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
     const run_server_step = b.step("run-server", "Build and run the TCP server");
     run_server_step.dependOn(&run_server_cmd.step);
 
-    // Client 
+    // Client
     const client_exe_mod = b.createModule(.{
         .root_source_file = b.path("src/client.zig"),
         .target = target,
