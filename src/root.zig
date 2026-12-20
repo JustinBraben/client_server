@@ -1,73 +1,25 @@
-//! Common protocol definitions shared by client and server.
+//! client_server: networking for games with an authoritative server.
+//!
+//! A game describes its messages once with `Protocol`, and gets a `Server` (many
+//! clients, over TCP and in-process loopback at once) and a `Client`. Both are driven
+//! from the game's tick with `poll`; their network I/O runs in tasks of their own.
+//! See README.md for an overview and `examples/` for whole programs.
+
 const std = @import("std");
 
-pub const PORT: u16 = 7777;
-pub const HOST: []const u8 = "127.0.0.1";
-pub const MAX_MESSAGE_LEN: usize = 4096;
+pub const codec = @import("codec.zig");
+pub const frame = @import("frame.zig");
+pub const transport = @import("transport.zig");
+pub const Connection = transport.Connection;
 
-/// A parsed client command.
-pub const Command = union(enum) {
-    ping,
-    echo: []const u8,
-    quit,
-    unknown: []const u8,
+const protocol = @import("protocol.zig");
+pub const Protocol = protocol.Protocol;
+pub const Spec = protocol.Spec;
+pub const Config = protocol.Config;
+pub const ClientId = protocol.ClientId;
+pub const DisconnectReason = protocol.DisconnectReason;
 
-    /// Parse a line received from the network (may contain a trailing \r).
-    /// The returned slice borrows from `line`.
-    pub fn parse(line: []const u8) Command {
-        const trimmed = std.mem.trimEnd(u8, line, "\r\n");
-        if (std.mem.eql(u8, trimmed, "PING")) return .ping;
-        if (std.mem.eql(u8, trimmed, "QUIT")) return .quit;
-        if (std.mem.startsWith(u8, trimmed, "ECHO ") and trimmed.len > 5)
-            return .{ .echo = trimmed[5..] };
-        return .{ .unknown = trimmed };
-    }
-};
-
-test "parse PING" {
-    try std.testing.expect(Command.parse("PING") == .ping);
-}
-
-test "parse PING with CRLF" {
-    try std.testing.expect(Command.parse("PING\r\n") == .ping);
-}
-
-test "parse PING with LF" {
-    try std.testing.expect(Command.parse("PING\n") == .ping);
-}
-
-test "parse QUIT" {
-    try std.testing.expect(Command.parse("QUIT") == .quit);
-}
-
-test "parse ECHO with payload" {
-    const cmd = Command.parse("ECHO hello world");
-    try std.testing.expect(cmd == .echo);
-    try std.testing.expectEqualStrings("hello world", cmd.echo);
-}
-
-test "parse ECHO with payload and CRLF" {
-    const cmd = Command.parse("ECHO hello world\r\n");
-    try std.testing.expect(cmd == .echo);
-    try std.testing.expectEqualStrings("hello world", cmd.echo);
-}
-
-test "parse bare ECHO without payload is unknown" {
-    try std.testing.expect(Command.parse("ECHO") == .unknown);
-}
-
-test "parse ECHO with only a space is unknown" {
-    // "ECHO " has length 5, not > 5, so treated as unknown
-    try std.testing.expect(Command.parse("ECHO ") == .unknown);
-}
-
-test "parse unknown command" {
-    const cmd = Command.parse("INVALID");
-    try std.testing.expect(cmd == .unknown);
-    try std.testing.expectEqualStrings("INVALID", cmd.unknown);
-}
-
-test "parse empty line is unknown" {
-    try std.testing.expect(Command.parse("") == .unknown);
-    try std.testing.expect(Command.parse("\r\n") == .unknown);
+test {
+    std.testing.refAllDecls(@This());
+    _ = protocol;
 }
