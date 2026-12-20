@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
 
     std.debug.print("connecting to {s}:{d} as {s}...\n", .{ host, port, name });
     const address: Io.net.IpAddress = try .parse(host, port);
-    const client = try Net.Client.connectTcp(gpa, io, address, .{ .name = name }, .{});
+    const client = try Net.Client.connectUdp(gpa, io, address, .{ .name = name }, .{});
 
     var line_buffer: [64][]u8 = undefined;
     var lines: Io.Queue([]u8) = .init(&line_buffer);
@@ -54,19 +54,20 @@ fn run(gpa: std.mem.Allocator, io: Io, client: *Net.Client, lines: *Io.Queue([]u
         };
 
         var batch: [16][]u8 = undefined;
-        const n = lines.getUncancelable(io, &batch, 0) catch {
+        const n = lines.getUncancelable(io, &batch, 0) catch blk: {
             // stdin ended
             client.disconnect();
-            continue;
+            break :blk 0;
         };
         for (batch[0..n]) |line| {
             defer gpa.free(line);
             if (std.mem.eql(u8, line, "/quit")) {
                 client.disconnect();
             } else if (line.len > 0) {
-                client.send(.{ .say = line }) catch |err| std.debug.print("can't send: {t}\n", .{err});
+                client.send(.reliable, .{ .say = line }) catch |err| std.debug.print("can't send: {t}\n", .{err});
             }
         }
+        client.flush();
         try io.sleep(.fromMilliseconds(tick_ms), .awake);
     }
 }

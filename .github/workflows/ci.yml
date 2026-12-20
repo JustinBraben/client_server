@@ -22,10 +22,11 @@ jobs:
           run: zig build --summary all
         - name: Build and test
           run: zig build test --summary all
-        - name: Run the echo and integrated examples
+        - name: Run the echo, integrated and prediction examples
           run: |
             zig build run-echo
             zig build run-integrated
+            zig build run-prediction
           # a hung server or client shouldn't hold the runner for hours
           timeout-minutes: 5
 

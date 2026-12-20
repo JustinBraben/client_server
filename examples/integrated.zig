@@ -3,8 +3,9 @@
 //! dedicated server and a remote player use. `zig build run-integrated`.
 //!
 //! The server is the authority: the client only sends what the player pressed, and
-//! shows where the server says it is. Pass `--lan` to also accept TCP players on port
-//! 7777, as "Open to LAN" would.
+//! shows where the server says it is. Inputs and positions are `.sequenced`: only the
+//! newest matters. Pass `--lan` to also take players over UDP on port 7777, as "Open
+//! to LAN" would.
 
 const std = @import("std");
 const cs = @import("client_server");
@@ -39,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
     const server = try Net.Server.create(gpa, io, .{});
     defer server.destroy();
     if (lan) {
-        try server.listenTcp(try .parseIp4("0.0.0.0", 7777));
+        try server.listenUdp(try .parseIp4("0.0.0.0", 7777));
         std.debug.print("open to LAN on port 7777\n", .{});
     }
     var x: f32 = 0;
@@ -70,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
         };
         x += @as(f32, @floatFromInt(input.dx)) * speed * tick_ms / 1000;
         z += @as(f32, @floatFromInt(input.dz)) * speed * tick_ms / 1000;
-        try server.broadcast(.{ .position = .{ .tick = tick, .x = x, .z = z } });
+        try server.broadcast(.sequenced, .{ .position = .{ .tick = tick, .x = x, .z = z } });
 
         // client tick: show what the server says, send what the player pressed
         for (try client.poll(a)) |ev| switch (ev) {
@@ -84,22 +85,15 @@ pub fn main(init: std.process.Init) !void {
             },
             .disconnected => |reason| return std.debug.print("client: disconnected: {t}\n", .{reason.kind}),
         };
-        if (client.state == .connected) {
+        if (client.state() == .connected) {
             // walk east, then north
             const walk: Input = if (tick < ticks / 2) .{ .dx = 1, .dz = 0 } else .{ .dx = 0, .dz = 1 };
-            try client.send(.{ .input = walk });
+            try client.send(.sequenced, .{ .input = walk });
         }
+        server.flush();
+        client.flush();
         try io.sleep(.fromMilliseconds(tick_ms), .awake);
     }
     std.debug.print("done\n", .{});
-
-    // leave, ticking the server too so it sees us go (`destroy` would otherwise wait
-    // for an answer from a server nobody is polling)
-    client.disconnect();
-    while (client.state != .closed) {
-        _ = arena.reset(.retain_capacity);
-        _ = try server.poll(arena.allocator());
-        _ = try client.poll(arena.allocator());
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    // the deferred `destroy`s say goodbye: the client leaves, then the server stops
 }

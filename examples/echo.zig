@@ -1,4 +1,4 @@
-//! The smallest use of the library: an echo server and a client over TCP, in one
+//! The smallest use of the library: an echo server and a client over UDP, in one
 //! process. `zig build run-echo`.
 
 const std = @import("std");
@@ -24,11 +24,11 @@ pub fn main(init: std.process.Init) !void {
     const server = try Net.Server.create(gpa, io, .{});
     defer server.destroy();
     // port 0: let the system pick a free one
-    try server.listenTcp(try .parseIp4("127.0.0.1", 0));
-    const address = server.tcpAddress().?;
+    try server.listenUdp(try .parseIp4("127.0.0.1", 0));
+    const address = server.udpAddress().?;
     std.debug.print("server listening on port {d}\n", .{address.getPort()});
 
-    const client = try Net.Client.connectTcp(gpa, io, address, {}, .{});
+    const client = try Net.Client.connectUdp(gpa, io, address, {}, .{});
     defer client.destroy();
 
     const requests = [_]Net.ClientMsg{
@@ -48,8 +48,8 @@ pub fn main(init: std.process.Init) !void {
         for (try server.poll(a)) |ev| switch (ev.kind) {
             .join_request => server.accept(ev.client),
             .message => |msg| switch (msg) {
-                .ping => try server.send(ev.client, .pong),
-                .echo => |text| try server.send(ev.client, .{ .echo = text }),
+                .ping => try server.send(ev.client, .reliable, .pong),
+                .echo => |text| try server.send(ev.client, .reliable, .{ .echo = text }),
             },
             .disconnected => {},
         };
@@ -67,25 +67,20 @@ pub fn main(init: std.process.Init) !void {
         };
 
         // one request at a time, once the last one is answered
-        if (client.state == .connected and sent == answered and sent < requests.len) {
+        if (client.state() == .connected and sent == answered and sent < requests.len) {
             switch (requests[sent]) {
                 .ping => std.debug.print("> ping\n", .{}),
                 .echo => |text| std.debug.print("> echo {s}\n", .{text}),
             }
-            try client.send(requests[sent]);
+            try client.send(.reliable, requests[sent]);
             sent += 1;
         }
+
+        // put what both sides sent this tick on the wire
+        server.flush();
+        client.flush();
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     std.debug.print("session complete\n", .{});
-
-    // leave, ticking the server too so it sees us go (`destroy` would otherwise wait
-    // for an answer from a server nobody is polling)
-    client.disconnect();
-    while (client.state != .closed) {
-        _ = arena.reset(.retain_capacity);
-        _ = try server.poll(arena.allocator());
-        _ = try client.poll(arena.allocator());
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    // the deferred `destroy`s say goodbye: the client leaves, then the server stops
 }

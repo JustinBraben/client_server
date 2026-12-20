@@ -1,51 +1,78 @@
-//! `Protocol(spec)`: a server and a client for one game's messages.
+//! `Protocol(spec)`: a server and a client for one game's messages, over UDP or
+//! in-process loopback.
 //!
-//! The server owns any number of connections, over TCP and loopback at once. Its tick
-//! calls `poll` for what happened since the last one (joins, messages, disconnects)
-//! and answers with `accept`, `reject`, `send`, `broadcast` and `kick`; none of these
-//! block, network I/O runs in tasks of its own. The client mirrors it.
+//! The server's tick calls `poll` for what happened since the last one (join
+//! requests, messages, disconnects), answers with `accept`, `reject`, `send`,
+//! `broadcast` and `kick`, and ends with `flush`, which packs what was sent into
+//! datagrams. Nothing blocks. The client mirrors it.
 //!
-//! On the wire, every frame is one `ToServer` or `ToClient` (see `codec.zig`): either
-//! a control message the library handles, or one of the game's messages.
+//! Every message is sent with a `Delivery`:
+//! - `.reliable` arrives once and in order, resent until it does: world state,
+//!   chunks, block edits, chat;
+//! - `.sequenced` may be lost, but is dropped if a newer message of the same kind
+//!   (the same tag of the message union) came first: positions, inputs, snapshots;
+//! - `.unreliable` may be lost, repeated or come out of order.
 //!
-//! A connection's life:
-//! 1. The client sends `hello` with the protocol's id and version and the game's
-//!    `Join` (a name, a token...). A wrong id or version is turned away here.
-//! 2. The server's game sees `join_request` and calls `accept` or `reject`.
-//! 3. Once accepted, both sides exchange game messages. Each side pings the other
-//!    every `keepalive_ms`, and drops a peer it hasn't heard from in `timeout_ms`.
-//! 4. Either side ends it with a `disconnect` (a reason and a message), sent before
-//!    the connection closes, so the other side can say why.
+//! A connection's life (see `packet.zig` for the datagrams):
+//! 1. The client sends a connect request with the protocol's id and version, padded
+//!    to full size. A wrong version or a full server is turned away here.
+//! 2. The server answers with a challenge: a token made from the client's address,
+//!    keeping no state, so spoofed requests cost it nothing.
+//! 3. The client sends the token back with its `Join`. The server gives it a session
+//!    and its game sees `join_request`, then calls `accept` or `reject`.
+//! 4. Once accepted, both sides exchange messages. The client pings, which also
+//!    estimates the server's clock (`serverTime`), and either side drops a peer it
+//!    hasn't heard from in `timeout_ms`.
+//! 5. Either side ends it with a disconnect (a reason and a message), sent three
+//!    times since datagrams may be lost.
 
 const std = @import("std");
 const Io = std.Io;
 const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 const codec = @import("codec.zig");
-const transport = @import("transport.zig");
-const Connection = transport.Connection;
-const link = @import("link.zig");
-const Link = link.Link;
+const packet = @import("packet.zig");
+const reliability = @import("reliability.zig");
+const Endpoint = reliability.Endpoint;
+const socket = @import("socket.zig");
+const Address = socket.Address;
+const sim = @import("sim.zig");
 
-const log = std.log.scoped(.client_server);
+pub const Delivery = packet.Delivery;
+pub const Stats = reliability.Stats;
 
 pub const Config = struct {
     /// players joined (or waiting for `accept`) at once; more are turned away with
     /// `server_full`
     max_clients: u16 = 32,
-    /// connections still in the handshake, on top of `max_clients`
-    max_handshakes: u16 = 8,
-    /// largest frame either side accepts; a bigger one ends the connection
-    max_frame_len: u32 = 4 * 1024 * 1024,
-    /// frames queued for one connection before it counts as too slow and is dropped
-    outbound_frames: u32 = 4096,
-    /// frames received and not yet polled, for all connections together
-    inbound_frames: u32 = 8192,
+    /// largest reliable message either side accepts
+    max_message_len: u32 = 1024 * 1024,
+    /// bytes per second sent to each peer at most; reliable messages beyond it wait
+    send_rate: u32 = 1024 * 1024,
+    /// reliable bytes queued for one peer and not yet acked; past this it counts as
+    /// too slow and is dropped
+    max_pending_bytes: usize = 32 * 1024 * 1024,
+    /// datagrams received and not yet polled; more are dropped
+    inbound_packets: u32 = 8192,
+    /// a client pings at least this often (faster at first, to learn the clock)
     keepalive_ms: u32 = 1000,
     /// a peer that sends nothing for this long, the handshake included, is dropped
     timeout_ms: u32 = 15_000,
-    /// how long a closing connection gets to send its last frames
-    close_timeout_ms: u32 = 2000,
+    /// how often a client repeats its handshake until answered
+    retry_ms: u32 = 250,
+    /// how long a server remembers a closed connection, to answer its stragglers
+    linger_ms: u32 = 2000,
+    /// simulated loss, latency and so on, applied to everything this side sends
+    simulate: sim.Conditions = .none,
+
+    fn endpointOptions(c: Config) reliability.Options {
+        return .{
+            .max_message_len = c.max_message_len,
+            .send_rate = c.send_rate,
+            .max_pending_bytes = c.max_pending_bytes,
+            .max_assembling_bytes = @max(8 * 1024 * 1024, 2 * @as(usize, c.max_message_len)),
+        };
+    }
 };
 
 /// A client of a server, valid until it disconnects: the slot is then reused with
@@ -69,7 +96,7 @@ pub const DisconnectReason = struct {
     message: []const u8 = "",
 
     pub const Kind = enum(u8) {
-        /// the connection closed without a disconnect message
+        /// the connection ended without a reason given
         closed,
         /// the peer said goodbye: the client left, or the server stopped
         left,
@@ -78,7 +105,7 @@ pub const DisconnectReason = struct {
         /// the server's game turned the join down
         rejected,
         server_full,
-        /// the client was built for another protocol id or version
+        /// the client was built for another protocol version
         version_mismatch,
         timed_out,
         /// the other side couldn't keep up with what was sent to it
@@ -96,7 +123,8 @@ pub const Spec = struct {
     id: [4]u8,
     /// bump it whenever a message type changes
     version: u32,
-    /// what a client sends to join, such as its name
+    /// what a client sends to join, such as its name; it must encode to at most
+    /// `packet.max_join_len` bytes
     Join: type = void,
     /// the game's messages from clients to the server: a `union(enum)` usually
     ClientMsg: type,
@@ -112,50 +140,33 @@ pub fn Protocol(comptime spec: Spec) type {
         pub const ClientMsg = spec.ClientMsg;
         pub const ServerMsg = spec.ServerMsg;
 
-        pub const Hello = struct {
-            magic: [4]u8,
-            version: u32,
-            join: Join,
+        /// The library's own messages, inside payload packets.
+        pub const ClientControl = union(enum(u8)) {
+            /// the client's clock, in nanoseconds; answered with `pong`
+            ping: u64 = 0,
         };
 
-        pub const Disconnect = struct {
-            kind: DisconnectReason.Kind,
-            message: []const u8,
+        pub const ServerControl = union(enum(u8)) {
+            /// the game accepted the join
+            accepted: ClientId = 0,
+            pong: Pong = 1,
         };
 
-        /// The messages of the library itself.
-        pub fn Control(comptime Greeting: type) type {
-            return union(enum(u8)) {
-                /// client to server, first and only once
-                hello: Greeting = 0,
-                /// server to client: joined
-                accepted: ClientId = 1,
-                /// with a timestamp, sent back in `pong`
-                ping: u64 = 2,
-                pong: u64 = 3,
-                disconnect: Disconnect = 4,
-            };
-        }
+        pub const Pong = struct {
+            client_time: u64,
+            server_time: u64,
+        };
 
-        /// Everything a client sends.
+        /// Every message a client sends.
         pub const ToServer = union(enum(u8)) {
-            control: Control(Hello) = 0,
+            control: ClientControl = 0,
             game: ClientMsg = 1,
         };
 
-        /// Everything a server sends. It never sends `hello`, so its Join type stays out.
+        /// Every message a server sends.
         pub const ToClient = union(enum(u8)) {
-            control: Control(void) = 0,
+            control: ServerControl = 0,
             game: ServerMsg = 1,
-        };
-
-        /// The start of a hello, which the server checks before decoding the rest:
-        /// another version may have another `Join`.
-        const HelloHead = struct {
-            envelope: u8,
-            control: u8,
-            magic: [4]u8,
-            version: u32,
         };
 
         pub const Server = ServerType(@This());
@@ -163,21 +174,62 @@ pub fn Protocol(comptime spec: Spec) type {
     };
 }
 
-fn nowNs(io: Io) i96 {
-    return Io.Timestamp.now(io, .awake).nanoseconds;
+fn nowNs(io: Io) i64 {
+    return @intCast(Io.Timestamp.now(io, .awake).nanoseconds);
 }
 
-fn msToNs(ms: u32) i96 {
-    return @as(i96, ms) * std.time.ns_per_ms;
+fn msToNs(ms: u32) i64 {
+    return @as(i64, ms) * std.time.ns_per_ms;
 }
 
-fn reasonFromEnd(end: link.End) DisconnectReason {
-    return switch (end) {
-        .closed => .{ .kind = .closed, .message = "connection closed" },
-        .connection_lost => .{ .kind = .connection_lost, .message = "connection lost" },
-        .frame_too_long => .{ .kind = .protocol_error, .message = "message too long" },
-        .out_of_memory => .{ .kind = .connection_lost, .message = "out of memory" },
+/// The key a sequenced message is ordered by: its union tag, so each kind of
+/// message has a stream of its own.
+fn sequenceKey(comptime T: type, msg: T) u8 {
+    return switch (@typeInfo(T)) {
+        .@"union" => |u| if (u.tag_type != null) @truncate(@backingInt(std.meta.activeTag(msg))) else 0,
+        else => 0,
     };
+}
+
+fn reasonKind(raw: u8) DisconnectReason.Kind {
+    return @fromBackingInt(@intCast(raw));
+}
+
+fn truncateReason(message: []const u8) []const u8 {
+    return message[0..@min(message.len, packet.max_reason_len)];
+}
+
+fn randomNonZero(io: Io) u64 {
+    var bytes: [8]u8 = undefined;
+    while (true) {
+        io.random(&bytes);
+        const v = std.mem.readInt(u64, &bytes, .little);
+        if (v != 0) return v;
+    }
+}
+
+/// Sends a connection's payload packets to its address.
+const ConnOut = struct {
+    outlet: *socket.Outlet,
+    io: Io,
+    now: i64,
+    dest: Address,
+
+    pub fn datagram(o: ConnOut, bytes: []const u8) void {
+        o.outlet.send(o.io, o.now, o.dest, bytes);
+    }
+};
+
+fn sendPacket(
+    outlet: *socket.Outlet,
+    io: Io,
+    now: i64,
+    to: Address,
+    magic: [4]u8,
+    p: packet.Packet,
+) void {
+    var buf: [packet.max_packet]u8 = undefined;
+    outlet.send(io, now, to, packet.write(&buf, magic, p));
 }
 
 fn ServerType(comptime P: type) type {
@@ -198,31 +250,33 @@ fn ServerType(comptime P: type) type {
         pub const SendError = error{
             /// the client isn't joined (or is already gone)
             NotConnected,
-            /// the message encodes to more than `max_frame_len`
+            /// over `max_message_len`, or for `.unreliable` and `.sequenced`, over
+            /// what fits one packet
             MessageTooLong,
             OutOfMemory,
         };
 
         const State = enum {
-            /// waiting for hello
-            handshaking,
             /// the game has its join request
             pending,
             joined,
-            /// its last frames are going out; nothing more is read or sent
+            /// gone for the game; kept a while to answer stragglers
             closing,
         };
 
         const Conn = struct {
-            link: Link,
+            address: Address,
+            nonce: u64,
+            session: u64,
             state: State,
-            /// the game saw its join request, so it hears of the disconnect
-            announced: bool = false,
-            last_received: i96,
-            last_ping: i96,
-            closing_since: i96 = 0,
-            rtt_ns: ?i96 = null,
-            /// why it is closing; the message is owned
+            endpoint: Endpoint,
+            last_received: i64,
+            closing_since: i64 = 0,
+            /// the game heard of the disconnect
+            reported: bool = false,
+            /// it pinged: answer right away, so the pong's time is fresh
+            flush_now: bool = false,
+            /// why it closed; the message is owned
             reason: DisconnectReason = .{ .kind = .closed },
         };
 
@@ -234,141 +288,117 @@ fn ServerType(comptime P: type) type {
         gpa: Allocator,
         io: Io,
         config: Config,
-        inbox: link.Inbox,
-        inbox_buffer: []link.Item,
+        inbox: socket.Inbox,
+        outlet: socket.Outlet,
         slots: []Slot,
-        listener: ?transport.tcp.Listener = null,
-        accept_task: ?Io.Future(void) = null,
+        by_address: std.AutoHashMapUnmanaged(socket.Key, u16) = .empty,
+        secret: [16]u8,
+        start: i64,
+        /// the datagrams being handled by `poll`
+        batch: std.ArrayList(socket.Datagram) = .empty,
         /// the events of the last `poll`, built in its arena
         events: std.ArrayList(Event) = .empty,
 
-        /// The server lives on the heap: its tasks keep pointers into it.
+        /// The server lives on the heap: its receive task and loopback clients keep
+        /// pointers into it.
         pub fn create(gpa: Allocator, io: Io, config: Config) !*Server {
             const self = try gpa.create(Server);
             errdefer gpa.destroy(self);
-            const inbox_buffer = try gpa.alloc(link.Item, config.inbound_frames);
-            errdefer gpa.free(inbox_buffer);
-            const slots = try gpa.alloc(Slot, @as(usize, config.max_clients) + config.max_handshakes);
+            // room for closed connections lingering on top of the players
+            const slots = try gpa.alloc(Slot, 2 * @as(usize, config.max_clients) + 8);
             @memset(slots, .{});
+            var secret: [16]u8 = undefined;
+            io.random(&secret);
             self.* = .{
                 .gpa = gpa,
                 .io = io,
                 .config = config,
-                .inbox = .init(inbox_buffer),
-                .inbox_buffer = inbox_buffer,
+                .inbox = .init(gpa, config.inbound_packets),
+                .outlet = .init(gpa, config.simulate),
                 .slots = slots,
+                .secret = secret,
+                .start = nowNs(io),
             };
             return self;
         }
 
-        /// Tells every client the server is stopping, gives them `close_timeout_ms`
-        /// to hear it, then closes everything.
+        /// Tells every client the server is stopping and frees everything.
         pub fn destroy(self: *Server) void {
-            const io = self.io;
-            const gpa = self.gpa;
+            const now = nowNs(self.io);
+            for (self.slots) |*slot| {
+                const conn = slot.conn orelse continue;
+                if (conn.state != .closing) self.tellDisconnect(conn, .server_shutdown, "server stopped", now);
+                self.release(slot, conn);
+            }
+            // what the simulator holds goes out now
+            self.outlet.pump(self.io, std.math.maxInt(i64));
             self.stopListening();
-            for (self.slots) |*slot| {
-                if (slot.conn) |conn| self.beginClose(conn, .server_shutdown, "server stopped");
+            if (self.outlet.hub) |hub| {
+                hub.unregister(self.io, self.outlet.hub_id);
+                hub.unref(self.io);
             }
-            // wait for the clients to close their ends
-            const deadline = nowNs(io) + msToNs(self.config.close_timeout_ms);
-            var arena: std.heap.ArenaAllocator = .init(gpa);
-            defer arena.deinit();
-            while (self.connectionCount() > 0 and nowNs(io) < deadline) {
-                _ = arena.reset(.retain_capacity);
-                _ = self.poll(arena.allocator()) catch break;
-                io.sleep(.fromMilliseconds(5), .awake) catch break;
-            }
-            for (self.slots) |*slot| {
-                if (slot.conn) |conn| self.release(slot, conn);
-            }
-            self.inbox.close(io);
-            var rest: [64]link.Item = undefined;
-            while (true) {
-                const n = self.inbox.getUncancelable(io, &rest, 0) catch break;
-                if (n == 0) break;
-                for (rest[0..n]) |item| item.deinit(gpa);
-            }
-            gpa.free(self.inbox_buffer);
-            gpa.free(self.slots);
-            gpa.destroy(self);
+            self.outlet.deinit();
+            for (self.batch.items) |d| self.gpa.free(d.data);
+            self.batch.deinit(self.gpa);
+            self.inbox.deinit();
+            self.by_address.deinit(self.gpa);
+            self.gpa.free(self.slots);
+            self.gpa.destroy(self);
         }
 
-        /// Accepts TCP connections on `address` (port 0 picks a free port; see
-        /// `tcpAddress`).
-        pub fn listenTcp(self: *Server, address: net.IpAddress) !void {
-            if (self.listener != null) return error.AlreadyListening;
-            self.listener = try .listen(self.io, address);
-            errdefer {
-                self.listener.?.deinit(self.io);
-                self.listener = null;
-            }
-            self.accept_task = try self.io.concurrent(acceptLoop, .{self});
+        /// Takes clients over UDP on `address`; port 0 picks a free one (see
+        /// `udpAddress`).
+        pub fn listenUdp(self: *Server, address: net.IpAddress) !void {
+            if (self.outlet.udp != null) return error.AlreadyListening;
+            self.outlet.udp = try .open(self.gpa, self.io, address, &self.inbox);
         }
 
-        /// The address the TCP listener is bound to.
-        pub fn tcpAddress(self: *const Server) ?net.IpAddress {
-            const l = &(self.listener orelse return null);
-            return l.localAddress();
+        /// The address the UDP socket is bound to.
+        pub fn udpAddress(self: *const Server) ?net.IpAddress {
+            const udp = self.outlet.udp orelse return null;
+            return udp.localAddress();
         }
 
-        /// Stops accepting TCP connections. The ones already made stay.
+        /// Closes the UDP socket. Clients over it time out, unless kicked first;
+        /// loopback clients stay.
         pub fn stopListening(self: *Server) void {
-            if (self.accept_task) |*task| {
-                task.cancel(self.io);
-                self.accept_task = null;
-            }
-            if (self.listener) |*l| {
-                l.deinit(self.io);
-                self.listener = null;
+            if (self.outlet.udp) |udp| {
+                udp.close();
+                self.outlet.udp = null;
             }
         }
 
-        /// A connection to this server in the same process, for `Client.connect`.
-        /// The server picks it up on its next `poll`.
-        pub fn loopback(self: *Server) !Connection {
-            const ends = try transport.loopback.pair(self.gpa, self.io);
-            errdefer ends[1].destroy();
-            try self.addConnection(ends[0]);
-            return ends[1];
+        /// Stops the UDP receive task, before a hot reload swaps the code out. Polling
+        /// and sending still work; nothing new arrives over UDP until `resumeTasks`.
+        pub fn suspendTasks(self: *Server) void {
+            if (self.outlet.udp) |udp| udp.suspendTasks();
         }
 
-        /// Takes over a connection of any transport, as if the TCP listener had
-        /// accepted it. The server picks it up on its next `poll`.
-        pub fn addConnection(self: *Server, connection: Connection) !void {
-            self.inbox.putOne(self.io, .{
-                .slot = 0,
-                .generation = 0,
-                .what = .{ .connection = connection },
-            }) catch |err| {
-                connection.destroy();
-                return err;
-            };
+        /// Starts it again, after the reload.
+        pub fn resumeTasks(self: *Server) !void {
+            if (self.outlet.udp) |udp| try udp.resumeTasks();
         }
 
-        fn acceptLoop(self: *Server) void {
-            const io = self.io;
-            const listener = &self.listener.?;
-            while (true) {
-                const max = self.config.max_frame_len;
-                const conn = listener.accept(self.gpa, io, max) catch |err| switch (err) {
-                    error.Canceled => return,
-                    else => {
-                        log.warn("accept failed: {t}", .{err});
-                        // don't spin on a listener that keeps failing
-                        io.sleep(.fromMilliseconds(100), .awake) catch return;
-                        continue;
-                    },
-                };
-                self.inbox.putOne(io, .{
-                    .slot = 0,
-                    .generation = 0,
-                    .what = .{ .connection = conn },
-                }) catch {
-                    conn.destroy();
-                    return;
-                };
+        pub const Loopback = struct {
+            hub: *socket.Hub,
+            address: u32,
+        };
+
+        /// The process's loopback hub, for `Client.connectLoopback`.
+        pub fn loopbackHub(self: *Server) !Loopback {
+            if (self.outlet.hub == null) {
+                const hub = try socket.Hub.create(self.gpa);
+                errdefer hub.unref(self.io);
+                self.outlet.hub_id = try hub.register(self.io, &self.inbox);
+                self.outlet.hub = hub;
             }
+            return .{ .hub = self.outlet.hub.?, .address = self.outlet.hub_id };
+        }
+
+        /// Nanoseconds since the server was created: the clock `Client.serverTime`
+        /// estimates.
+        pub fn time(self: *const Server) i64 {
+            return nowNs(self.io) - self.start;
         }
 
         /// What happened since the last poll. Messages are decoded into `arena`, and
@@ -378,158 +408,261 @@ fn ServerType(comptime P: type) type {
             const io = self.io;
             self.events = .empty;
             const now = nowNs(io);
+            self.outlet.pump(io, now);
 
-            var items: [64]link.Item = undefined;
-            while (true) {
-                const n = self.inbox.getUncancelable(io, &items, 0) catch 0;
-                if (n == 0) break;
-                for (items[0..n], 0..) |item, i| self.handle(arena, item, now) catch |err| {
-                    for (items[i + 1 .. n]) |rest| rest.deinit(self.gpa);
-                    return err;
-                };
+            self.inbox.drain(io, &self.batch);
+            defer {
+                for (self.batch.items) |d| self.gpa.free(d.data);
+                self.batch.clearRetainingCapacity();
             }
+            for (self.batch.items) |d| try self.handle(arena, d, now);
 
             for (self.slots) |*slot| {
                 const conn = slot.conn orelse continue;
+                if (conn.state != .closing and now - conn.last_received > msToNs(self.config.timeout_ms)) {
+                    self.close(conn, .timed_out, "timed out", .tell, now);
+                }
                 if (conn.state == .closing) {
-                    if (now - conn.closing_since > msToNs(self.config.close_timeout_ms)) {
-                        try self.finalize(arena, slot, conn);
+                    if (!conn.reported) {
+                        conn.reported = true;
+                        const reason: DisconnectReason = .{
+                            .kind = conn.reason.kind,
+                            .message = try arena.dupe(u8, conn.reason.message),
+                        };
+                        try self.events.append(arena, .{
+                            .client = self.idOf(slot),
+                            .kind = .{ .disconnected = reason },
+                        });
                     }
-                } else if (now - conn.last_received > msToNs(self.config.timeout_ms)) {
-                    self.beginClose(conn, .timed_out, "timed out");
-                } else if (conn.state == .joined and
-                    now - conn.last_ping >= msToNs(self.config.keepalive_ms))
-                {
-                    conn.last_ping = now;
-                    self.sendControl(conn, .{ .ping = @intCast(now) });
+                    if (now - conn.closing_since > msToNs(self.config.linger_ms)) self.release(slot, conn);
+                } else if (conn.flush_now or conn.endpoint.ackDue()) {
+                    conn.flush_now = false;
+                    self.flushConn(conn, now);
                 }
             }
             return self.events.items;
         }
 
-        fn handle(self: *Server, arena: Allocator, item: link.Item, now: i96) Allocator.Error!void {
-            switch (item.what) {
-                .connection => |c| self.adopt(c, now),
-                .frame => |f| {
-                    defer self.gpa.free(f);
-                    const slot = self.current(item) orelse return;
-                    const conn = slot.conn.?;
-                    if (conn.state == .closing) return;
-                    conn.last_received = now;
-                    try self.handleFrame(arena, slot, conn, f, now);
-                },
-                .ended => |end| {
-                    const slot = self.current(item) orelse return;
-                    const conn = slot.conn.?;
-                    if (conn.state != .closing) conn.reason = try self.ownedReason(reasonFromEnd(end));
-                    try self.finalize(arena, slot, conn);
-                },
+        /// Sends what was queued since the last flush, and anything due again. Call
+        /// it at the end of every tick.
+        pub fn flush(self: *Server) void {
+            const now = nowNs(self.io);
+            for (self.slots) |slot| {
+                const conn = slot.conn orelse continue;
+                if (conn.state != .closing) self.flushConn(conn, now);
             }
+            self.outlet.pump(self.io, now);
         }
 
-        /// The slot of an item's connection, unless the connection is already gone.
-        fn current(self: *Server, item: link.Item) ?*Slot {
-            if (item.slot >= self.slots.len) return null;
-            const slot = &self.slots[item.slot];
-            if (slot.conn == null or slot.generation != item.generation) return null;
-            return slot;
+        fn flushConn(self: *Server, conn: *Conn, now: i64) void {
+            conn.endpoint.flush(now, P.id, conn.session, ConnOut{
+                .outlet = &self.outlet,
+                .io = self.io,
+                .now = now,
+                .dest = conn.address,
+            });
         }
 
-        fn adopt(self: *Server, c: Connection, now: i96) void {
-            const index = for (self.slots, 0..) |slot, i| {
-                if (slot.conn == null) break i;
-            } else {
-                log.warn("too many connections, dropping one", .{});
-                c.destroy();
-                return;
-            };
-            const slot = &self.slots[index];
-            const conn = self.gpa.create(Conn) catch {
-                c.destroy();
-                return;
-            };
-            conn.* = .{
-                .link = undefined,
-                .state = .handshaking,
-                .last_received = now,
-                .last_ping = now,
-            };
-            conn.link.start(
-                self.gpa,
-                self.io,
-                c,
-                &self.inbox,
-                @intCast(index),
-                slot.generation,
-                self.config.outbound_frames,
-            ) catch |err| {
-                log.warn("can't start a connection: {t}", .{err});
-                self.gpa.destroy(conn);
-                c.destroy();
-                return;
-            };
-            slot.conn = conn;
-        }
-
-        fn handleFrame(
-            self: *Server,
+        const Sink = struct {
+            server: *Server,
             arena: Allocator,
             slot: *Slot,
-            conn: *Conn,
-            f: []const u8,
-            now: i96,
-        ) Allocator.Error!void {
-            const id = self.idOf(slot);
-            if (conn.state == .handshaking) {
-                var head_reader: Io.Reader = .fixed(f);
-                const head = codec.decode(P.HelloHead, &head_reader, arena) catch
-                    return self.beginClose(conn, .protocol_error, "expected a hello");
-                if (head.envelope != 0 or head.control != 0)
-                    return self.beginClose(conn, .protocol_error, "expected a hello");
-                if (!std.mem.eql(u8, &head.magic, &P.id))
-                    return self.beginClose(conn, .version_mismatch, "not this game's server");
-                if (head.version != P.version) {
-                    const message = try std.fmt.allocPrint(
-                        arena,
-                        "server is version {d}, client is version {d}",
-                        .{ P.version, head.version },
-                    );
-                    return self.beginClose(conn, .version_mismatch, message);
-                }
-            }
+            now: i64,
 
-            const msg = codec.decodeBytes(P.ToServer, f, arena) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return self.beginClose(conn, .protocol_error, "bad message"),
-            };
-            switch (msg) {
-                .game => |game| {
-                    if (conn.state != .joined)
-                        return self.beginClose(conn, .protocol_error, "message before joining");
-                    try self.events.append(arena, .{ .client = id, .kind = .{ .message = game } });
-                },
-                .control => |control| switch (control) {
-                    .hello => |hello| {
-                        if (conn.state != .handshaking)
-                            return self.beginClose(conn, .protocol_error, "hello twice");
-                        if (self.playerCount() >= self.config.max_clients)
-                            return self.beginClose(conn, .server_full, "server is full");
-                        conn.state = .pending;
-                        conn.announced = true;
-                        try self.events.append(arena, .{
-                            .client = id,
-                            .kind = .{ .join_request = hello.join },
+            pub fn message(s: Sink, delivery: Delivery, data: []const u8) error{ BadMessage, OutOfMemory }!void {
+                const msg = codec.decodeBytes(P.ToServer, data, s.arena) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.BadMessage,
+                };
+                const conn = s.slot.conn.?;
+                if (conn.state == .closing) return;
+                switch (msg) {
+                    .game => |game| {
+                        if (conn.state != .joined) {
+                            // a reliable message can't come before the accept it follows
+                            if (delivery == .reliable) return error.BadMessage;
+                            return;
+                        }
+                        try s.server.events.append(s.arena, .{
+                            .client = s.server.idOf(s.slot),
+                            .kind = .{ .message = game },
                         });
                     },
-                    .ping => |stamp| self.sendControl(conn, .{ .pong = stamp }),
-                    .pong => |stamp| conn.rtt_ns = now - @as(i96, stamp),
-                    .disconnect => |d| {
-                        // it closes its end next; take its reason and wait for that
-                        self.close(conn, d.kind, d.message, .quietly);
+                    .control => |c| switch (c) {
+                        .ping => |t| {
+                            s.server.queueControl(conn, .unreliable, .{ .pong = .{
+                                .client_time = t,
+                                .server_time = @intCast(s.now - s.server.start),
+                            } });
+                            conn.flush_now = true;
+                        },
                     },
-                    .accepted => return self.beginClose(conn, .protocol_error, "unexpected message"),
-                },
+                }
             }
+        };
+
+        fn handle(
+            self: *Server,
+            arena: Allocator,
+            d: socket.Datagram,
+            now: i64,
+        ) Allocator.Error!void {
+            const p = packet.parse(P.id, d.data) orelse return;
+            switch (p) {
+                .connect_request => |c| {
+                    if (c.version != P.version) {
+                        var buf: [96]u8 = undefined;
+                        const message = std.fmt.bufPrint(
+                            &buf,
+                            "server is version {d}, client is version {d}",
+                            .{ P.version, c.version },
+                        ) catch unreachable;
+                        return self.refuse(d.from, c.nonce, .version_mismatch, message, now);
+                    }
+                    if (self.by_address.get(d.from.key()) == null and self.playerCount() >= self.config.max_clients)
+                        return self.refuse(d.from, c.nonce, .server_full, "server is full", now);
+                    self.send_packet(d.from, .{ .challenge = .{
+                        .nonce = c.nonce,
+                        .token = self.token(d.from, c.nonce, self.bucket(now)),
+                    } }, now);
+                },
+                .response => |r| try self.handleResponse(arena, d.from, r.nonce, r.token, r.join, now),
+                .payload => |payload| {
+                    const index = self.by_address.get(d.from.key()) orelse return;
+                    const slot = &self.slots[index];
+                    const conn = slot.conn orelse return;
+                    if (conn.session != payload.session) return;
+                    if (conn.state == .closing) {
+                        // it didn't hear the disconnect
+                        return self.send_packet(conn.address, .{ .disconnect = .{
+                            .session = conn.session,
+                            .reason = @backingInt(conn.reason.kind),
+                            .message = truncateReason(conn.reason.message),
+                        } }, now);
+                    }
+                    conn.last_received = now;
+                    const sink: Sink = .{ .server = self, .arena = arena, .slot = slot, .now = now };
+                    conn.endpoint.receive(now, payload, sink) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.MessageTooLong => self.close(
+                            conn,
+                            .protocol_error,
+                            "message too long",
+                            .tell,
+                            now,
+                        ),
+                        error.Malformed, error.BadMessage => self.close(
+                            conn,
+                            .protocol_error,
+                            "bad message",
+                            .tell,
+                            now,
+                        ),
+                    };
+                },
+                .disconnect => |g| {
+                    const index = self.by_address.get(d.from.key()) orelse return;
+                    const conn = self.slots[index].conn orelse return;
+                    if (conn.session != g.session or conn.state == .closing) return;
+                    self.close(conn, reasonKind(g.reason), g.message, .quietly, now);
+                },
+                // only servers send these
+                .refused, .challenge, .session => {},
+            }
+        }
+
+        fn handleResponse(
+            self: *Server,
+            arena: Allocator,
+            from: Address,
+            nonce: u64,
+            tok: u64,
+            join_bytes: []const u8,
+            now: i64,
+        ) Allocator.Error!void {
+            const b = self.bucket(now);
+            if (tok != self.token(from, nonce, b) and tok != self.token(from, nonce, b -% 1)) return;
+
+            if (self.by_address.get(from.key())) |index| {
+                if (self.slots[index].conn) |conn| {
+                    if (conn.nonce == nonce) {
+                        // it didn't hear our answer
+                        if (conn.state == .closing)
+                            return self.refuse(from, nonce, conn.reason.kind, conn.reason.message, now);
+                        return self.send_packet(from, .{ .session = .{
+                            .nonce = nonce,
+                            .session = conn.session,
+                        } }, now);
+                    }
+                    // the same address joining afresh: the old connection is over
+                    self.close(conn, .left, "joined again", .quietly, now);
+                }
+                _ = self.by_address.remove(from.key());
+            }
+
+            if (self.playerCount() >= self.config.max_clients)
+                return self.refuse(from, nonce, .server_full, "server is full", now);
+            const join = codec.decodeBytes(P.Join, join_bytes, arena) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return self.refuse(from, nonce, .protocol_error, "bad join", now),
+            };
+            const index = for (self.slots, 0..) |s, i| {
+                if (s.conn == null) break i;
+            } else return self.refuse(from, nonce, .server_full, "server is full", now);
+
+            const conn = try self.gpa.create(Conn);
+            errdefer self.gpa.destroy(conn);
+            try self.by_address.put(self.gpa, from.key(), @intCast(index));
+            conn.* = .{
+                .address = from,
+                .nonce = nonce,
+                .session = randomNonZero(self.io),
+                .state = .pending,
+                .endpoint = .init(self.gpa, self.config.endpointOptions()),
+                .last_received = now,
+            };
+            const slot = &self.slots[index];
+            slot.conn = conn;
+            self.send_packet(from, .{ .session = .{ .nonce = nonce, .session = conn.session } }, now);
+            try self.events.append(arena, .{
+                .client = self.idOf(slot),
+                .kind = .{ .join_request = join },
+            });
+        }
+
+        fn bucket(self: *const Server, now: i64) u64 {
+            return @intCast(@divFloor(now - self.start, 10 * std.time.ns_per_s));
+        }
+
+        /// What a client must send back to show it gets packets at its address.
+        fn token(self: *const Server, from: Address, nonce: u64, b: u64) u64 {
+            const k = from.key();
+            var msg: [1 + 2 + 16 + 8 + 8]u8 = undefined;
+            msg[0] = k.kind;
+            std.mem.writeInt(u16, msg[1..3], k.port, .little);
+            @memcpy(msg[3..19], &k.bytes);
+            std.mem.writeInt(u64, msg[19..27], nonce, .little);
+            std.mem.writeInt(u64, msg[27..35], b, .little);
+            return std.crypto.auth.siphash.SipHash64(2, 4).toInt(&msg, &self.secret);
+        }
+
+        fn send_packet(self: *Server, to: Address, p: packet.Packet, now: i64) void {
+            sendPacket(&self.outlet, self.io, now, to, P.id, p);
+        }
+
+        fn refuse(
+            self: *Server,
+            to: Address,
+            nonce: u64,
+            kind: DisconnectReason.Kind,
+            message: []const u8,
+            now: i64,
+        ) void {
+            self.send_packet(to, .{ .refused = .{
+                .nonce = nonce,
+                .reason = @backingInt(kind),
+                .message = truncateReason(message),
+            } }, now);
         }
 
         /// Lets a client that asked to join in.
@@ -537,44 +670,80 @@ fn ServerType(comptime P: type) type {
             const conn = self.lookup(client) orelse return;
             if (conn.state != .pending) return;
             conn.state = .joined;
-            self.sendControl(conn, .{ .accepted = client });
+            self.queueControl(conn, .reliable, .{ .accepted = client });
         }
 
         /// Turns a join request down, telling the client why.
         pub fn reject(self: *Server, client: ClientId, message: []const u8) void {
             const conn = self.lookup(client) orelse return;
-            self.beginClose(conn, .rejected, message);
+            self.close(conn, .rejected, message, .tell, nowNs(self.io));
         }
 
-        /// Disconnects a client, telling it why. Its `disconnected` event comes later.
+        /// Disconnects a client, telling it why. Its `disconnected` event comes from the
+        /// next poll.
         pub fn kick(self: *Server, client: ClientId, message: []const u8) void {
             const conn = self.lookup(client) orelse return;
-            self.beginClose(conn, .kicked, message);
+            self.close(conn, .kicked, message, .tell, nowNs(self.io));
         }
 
-        /// Sends a message to a joined client.
-        pub fn send(self: *Server, client: ClientId, msg: P.ServerMsg) SendError!void {
+        /// Queues a message to a joined client, for the next `flush`.
+        pub fn send(
+            self: *Server,
+            client: ClientId,
+            delivery: Delivery,
+            msg: P.ServerMsg,
+        ) SendError!void {
             const conn = self.lookup(client) orelse return error.NotConnected;
             if (conn.state != .joined) return error.NotConnected;
-            const f = try self.encode(.{ .game = msg });
-            self.queue(conn, f);
+            const data = try codec.encodeAlloc(self.gpa, P.ToClient{ .game = msg });
+            try self.queueTo(conn, delivery, sequenceKey(P.ServerMsg, msg), data);
         }
 
-        /// Sends a message to every joined client.
-        pub fn broadcast(self: *Server, msg: P.ServerMsg) SendError!void {
-            return self.broadcastExcept(null, msg);
+        /// Queues a message to every joined client.
+        pub fn broadcast(self: *Server, delivery: Delivery, msg: P.ServerMsg) SendError!void {
+            return self.broadcastExcept(null, delivery, msg);
         }
 
-        /// Sends a message to every joined client but one, such as the one it's about.
-        pub fn broadcastExcept(self: *Server, except: ?ClientId, msg: P.ServerMsg) SendError!void {
-            const f = try self.encode(.{ .game = msg });
-            defer self.gpa.free(f);
+        /// Queues a message to every joined client but one, such as the one it's about.
+        pub fn broadcastExcept(
+            self: *Server,
+            except: ?ClientId,
+            delivery: Delivery,
+            msg: P.ServerMsg,
+        ) SendError!void {
+            const data = try codec.encodeAlloc(self.gpa, P.ToClient{ .game = msg });
+            defer self.gpa.free(data);
+            const key = sequenceKey(P.ServerMsg, msg);
             for (self.slots) |*slot| {
                 const conn = slot.conn orelse continue;
                 if (conn.state != .joined) continue;
                 if (except) |e| if (e.eql(self.idOf(slot))) continue;
-                self.queue(conn, try self.gpa.dupe(u8, f));
+                try self.queueTo(conn, delivery, key, try self.gpa.dupe(u8, data));
             }
+        }
+
+        fn queueTo(
+            self: *Server,
+            conn: *Conn,
+            delivery: Delivery,
+            key: u8,
+            data: []u8,
+        ) SendError!void {
+            conn.endpoint.queue(delivery, key, data) catch |err| switch (err) {
+                error.TooMuchPending => self.close(conn, .too_slow, "too slow to keep up", .tell, nowNs(self.io)),
+                error.MessageTooLong => return error.MessageTooLong,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+        }
+
+        fn queueControl(
+            self: *Server,
+            conn: *Conn,
+            delivery: Delivery,
+            control: P.ServerControl,
+        ) void {
+            const data = codec.encodeAlloc(self.gpa, P.ToClient{ .control = control }) catch return;
+            self.queueTo(conn, delivery, 0, data) catch {};
         }
 
         /// Whether a client is joined.
@@ -583,10 +752,23 @@ fn ServerType(comptime P: type) type {
             return conn.state == .joined;
         }
 
-        /// The last round trip time measured to a client, from the keepalive pings.
+        /// The smoothed round trip time to a client.
         pub fn roundTrip(self: *Server, client: ClientId) ?Io.Duration {
             const conn = self.lookup(client) orelse return null;
-            return .fromNanoseconds(conn.rtt_ns orelse return null);
+            return .fromNanoseconds(conn.endpoint.roundTrip() orelse return null);
+        }
+
+        /// Round trip, loss and bandwidth of a client's connection.
+        pub fn stats(self: *Server, client: ClientId) ?Stats {
+            const conn = self.lookup(client) orelse return null;
+            return conn.endpoint.stats();
+        }
+
+        /// Reliable bytes queued for a client and not yet acked: hold off sending more
+        /// (more chunks, say) while this is high.
+        pub fn pendingBytes(self: *Server, client: ClientId) usize {
+            const conn = self.lookup(client) orelse return 0;
+            return conn.endpoint.pending_bytes;
         }
 
         /// Clients joined or waiting for `accept`.
@@ -599,7 +781,7 @@ fn ServerType(comptime P: type) type {
             return count;
         }
 
-        /// Connections in any state, those still in the handshake or closing included.
+        /// Connections in any state, the closed ones still lingering included.
         pub fn connectionCount(self: *const Server) usize {
             var count: usize = 0;
             for (self.slots) |slot| count += @intFromBool(slot.conn != null);
@@ -619,31 +801,18 @@ fn ServerType(comptime P: type) type {
             return if (conn.state == .closing) null else conn;
         }
 
-        fn encode(self: *Server, msg: P.ToClient) SendError![]u8 {
-            const f = try codec.encodeAlloc(self.gpa, msg);
-            if (f.len > self.config.max_frame_len) {
-                self.gpa.free(f);
-                return error.MessageTooLong;
-            }
-            return f;
-        }
-
-        fn queue(self: *Server, conn: *Conn, f: []u8) void {
-            if (!conn.link.queue(f)) self.beginClose(conn, .too_slow, "too slow to keep up");
-        }
-
-        fn sendControl(self: *Server, conn: *Conn, control: P.Control(void)) void {
-            const f = self.encode(.{ .control = control }) catch return;
-            self.queue(conn, f);
-        }
-
-        fn ownedReason(self: *Server, reason: DisconnectReason) Allocator.Error!DisconnectReason {
-            return .{ .kind = reason.kind, .message = try self.gpa.dupe(u8, reason.message) };
-        }
-
-        /// Sends the client a disconnect with the reason, then closes once it's out.
-        fn beginClose(self: *Server, conn: *Conn, kind: DisconnectReason.Kind, message: []const u8) void {
-            self.close(conn, kind, message, .tell);
+        fn tellDisconnect(
+            self: *Server,
+            conn: *Conn,
+            kind: DisconnectReason.Kind,
+            message: []const u8,
+            now: i64,
+        ) void {
+            for (0..3) |_| self.send_packet(conn.address, .{ .disconnect = .{
+                .session = conn.session,
+                .reason = @backingInt(kind),
+                .message = truncateReason(message),
+            } }, now);
         }
 
         fn close(
@@ -652,35 +821,23 @@ fn ServerType(comptime P: type) type {
             kind: DisconnectReason.Kind,
             message: []const u8,
             how: enum { tell, quietly },
+            now: i64,
         ) void {
             if (conn.state == .closing) return;
-            conn.reason = self.ownedReason(.{ .kind = kind, .message = message }) catch
-                .{ .kind = kind };
-            if (how == .tell) {
-                const goodbye: P.Disconnect = .{ .kind = kind, .message = message };
-                if (self.encode(.{ .control = .{ .disconnect = goodbye } })) |f| {
-                    _ = conn.link.queue(f);
-                } else |_| {}
-            }
+            self.gpa.free(conn.reason.message);
+            conn.reason = .{ .kind = kind, .message = self.gpa.dupe(u8, message) catch "" };
+            if (how == .tell) self.tellDisconnect(conn, kind, message, now);
             conn.state = .closing;
-            conn.closing_since = nowNs(self.io);
-            conn.link.finish();
-        }
-
-        fn finalize(self: *Server, arena: Allocator, slot: *Slot, conn: *Conn) Allocator.Error!void {
-            const id = self.idOf(slot);
-            if (conn.announced) {
-                const reason: DisconnectReason = .{
-                    .kind = conn.reason.kind,
-                    .message = try arena.dupe(u8, conn.reason.message),
-                };
-                try self.events.append(arena, .{ .client = id, .kind = .{ .disconnected = reason } });
-            }
-            self.release(slot, conn);
+            conn.closing_since = now;
         }
 
         fn release(self: *Server, slot: *Slot, conn: *Conn) void {
-            conn.link.stop();
+            const index: u16 = @intCast((@intFromPtr(slot) - @intFromPtr(self.slots.ptr)) / @sizeOf(Slot));
+            const key = conn.address.key();
+            if (self.by_address.get(key)) |i| if (i == index) {
+                _ = self.by_address.remove(key);
+            };
+            conn.endpoint.deinit();
             self.gpa.free(conn.reason.message);
             self.gpa.destroy(conn);
             slot.conn = null;
@@ -702,11 +859,9 @@ fn ClientType(comptime P: type) type {
         };
 
         pub const State = enum {
-            /// hello sent, waiting for the server to accept it
+            /// asking to join, waiting for the server's game to accept
             joining,
             connected,
-            /// its last frames are going out
-            closing,
             closed,
         };
 
@@ -716,36 +871,73 @@ fn ClientType(comptime P: type) type {
             OutOfMemory,
         };
 
+        const Phase = enum {
+            /// sending connect requests
+            request,
+            /// sending the challenge back with the join
+            response,
+            /// has a session, waiting for `accepted`
+            session,
+            connected,
+            closed,
+        };
+
+        const ClockSample = struct {
+            rtt: i64,
+            offset: i64,
+        };
+
         gpa: Allocator,
         io: Io,
         config: Config,
-        inbox: link.Inbox,
-        inbox_buffer: []link.Item,
-        link: Link,
-        state: State,
+        inbox: socket.Inbox,
+        outlet: socket.Outlet,
+        server: Address,
+        phase: Phase = .request,
+        nonce: u64,
+        token: u64 = 0,
+        /// the encoded `Join`
+        join: []u8,
+        session: u64 = 0,
+        endpoint: Endpoint,
         /// ours, once the server accepted us
         id: ?ClientId = null,
-        last_received: i96,
-        last_ping: i96,
-        closing_since: i96 = 0,
-        rtt_ns: ?i96 = null,
-        /// why it is closing; the message is owned
+        last_received: i64,
+        last_handshake: i64 = 0,
+        last_ping: i64 = 0,
+        pongs: u32 = 0,
+        clock: [8]ClockSample = undefined,
+        clock_len: usize = 0,
+        clock_next: usize = 0,
+        /// server time minus ours, from the best recent ping
+        offset_ns: ?i64 = null,
+        /// the game heard of the disconnect
+        reported: bool = false,
+        /// why it closed; the message is owned
         reason: DisconnectReason = .{ .kind = .closed },
+        batch: std.ArrayList(socket.Datagram) = .empty,
         events: std.ArrayList(Event) = .empty,
 
-        /// Connects to a server over TCP and asks to join. The answer comes from `poll`.
-        pub fn connectTcp(
+        /// Asks a server over UDP to join. The answer comes from `poll`.
+        pub fn connectUdp(
             gpa: Allocator,
             io: Io,
             address: net.IpAddress,
             join: P.Join,
             config: Config,
         ) !*Client {
-            const c = try transport.tcp.connect(gpa, io, address, config.max_frame_len);
-            return connect(gpa, io, c, join, config);
+            const self = try create(gpa, io, .{ .ip = address }, join, config);
+            errdefer self.destroy();
+            const any: net.IpAddress = switch (address) {
+                .ip4 => .{ .ip4 = .unspecified(0) },
+                .ip6 => .{ .ip6 = .unspecified(0) },
+            };
+            self.outlet.udp = try .open(gpa, io, any, &self.inbox);
+            self.sendHandshake(nowNs(io));
+            return self;
         }
 
-        /// Connects to a server in this process, such as single-player's.
+        /// Asks a server in this process to join, such as single-player's.
         pub fn connectLoopback(
             gpa: Allocator,
             io: Io,
@@ -753,77 +945,84 @@ fn ClientType(comptime P: type) type {
             join: P.Join,
             config: Config,
         ) !*Client {
-            return connect(gpa, io, try server.loopback(), join, config);
+            const lb = try server.loopbackHub();
+            const self = try create(gpa, io, .{ .loopback = lb.address }, join, config);
+            errdefer self.destroy();
+            lb.hub.ref(io);
+            self.outlet.hub = lb.hub;
+            self.outlet.hub_id = try lb.hub.register(io, &self.inbox);
+            self.sendHandshake(nowNs(io));
+            return self;
         }
 
-        /// Joins over a connection of any transport, which it takes over.
-        pub fn connect(
+        fn create(
             gpa: Allocator,
             io: Io,
-            connection: Connection,
+            server: Address,
             join: P.Join,
             config: Config,
         ) !*Client {
-            errdefer connection.destroy();
+            const encoded = try codec.encodeAlloc(gpa, join);
+            errdefer gpa.free(encoded);
+            if (encoded.len > packet.max_join_len) return error.JoinTooLong;
             const self = try gpa.create(Client);
-            errdefer gpa.destroy(self);
-            const inbox_buffer = try gpa.alloc(link.Item, config.inbound_frames);
-            errdefer gpa.free(inbox_buffer);
             const now = nowNs(io);
             self.* = .{
                 .gpa = gpa,
                 .io = io,
                 .config = config,
-                .inbox = .init(inbox_buffer),
-                .inbox_buffer = inbox_buffer,
-                .link = undefined,
-                .state = .joining,
+                .inbox = .init(gpa, config.inbound_packets),
+                .outlet = .init(gpa, config.simulate),
+                .server = server,
+                .nonce = randomNonZero(io),
+                .join = encoded,
+                .endpoint = .init(gpa, config.endpointOptions()),
                 .last_received = now,
-                .last_ping = now,
             };
-            const hello = try codec.encodeAlloc(gpa, P.ToServer{ .control = .{ .hello = .{
-                .magic = P.id,
-                .version = P.version,
-                .join = join,
-            } } });
-            errdefer gpa.free(hello);
-            try self.link.start(gpa, io, connection, &self.inbox, 0, 0, config.outbound_frames);
-            // the queue is empty, so this can't fail
-            _ = self.link.queue(hello);
             return self;
         }
 
-        /// Leaves (if still connected), waits up to `close_timeout_ms` for the server
-        /// to hear it, and frees the client.
+        /// Leaves (if still connected) and frees the client.
         pub fn destroy(self: *Client) void {
             const io = self.io;
-            const gpa = self.gpa;
-            if (self.state != .closed) {
-                self.beginClose(.left, "left");
-                const deadline = nowNs(io) + msToNs(self.config.close_timeout_ms);
-                var arena: std.heap.ArenaAllocator = .init(gpa);
-                defer arena.deinit();
-                while (self.state != .closed and nowNs(io) < deadline) {
-                    _ = arena.reset(.retain_capacity);
-                    _ = self.poll(arena.allocator()) catch break;
-                    if (self.state != .closed) io.sleep(.fromMilliseconds(5), .awake) catch break;
-                }
-                if (self.state != .closed) self.release();
+            if (self.phase != .closed) self.closeWith(.left, "left", .tell, nowNs(io));
+            self.outlet.pump(io, std.math.maxInt(i64));
+            if (self.outlet.udp) |udp| udp.close();
+            if (self.outlet.hub) |hub| {
+                hub.unregister(io, self.outlet.hub_id);
+                hub.unref(io);
             }
-            self.inbox.close(io);
-            var rest: [64]link.Item = undefined;
-            while (true) {
-                const n = self.inbox.getUncancelable(io, &rest, 0) catch break;
-                if (n == 0) break;
-                for (rest[0..n]) |item| item.deinit(gpa);
-            }
-            gpa.free(self.inbox_buffer);
-            gpa.destroy(self);
+            self.outlet.deinit();
+            self.endpoint.deinit();
+            self.gpa.free(self.join);
+            self.gpa.free(self.reason.message);
+            for (self.batch.items) |d| self.gpa.free(d.data);
+            self.batch.deinit(self.gpa);
+            self.inbox.deinit();
+            self.gpa.destroy(self);
         }
 
-        /// Leaves the server. The `disconnected` event comes from a later `poll`.
+        /// Leaves the server. The `disconnected` event comes from the next `poll`.
         pub fn disconnect(self: *Client) void {
-            self.beginClose(.left, "left");
+            self.closeWith(.left, "left", .tell, nowNs(self.io));
+        }
+
+        pub fn state(self: *const Client) State {
+            return switch (self.phase) {
+                .request, .response, .session => .joining,
+                .connected => .connected,
+                .closed => .closed,
+            };
+        }
+
+        /// Stops the UDP receive task, before a hot reload swaps the code out.
+        pub fn suspendTasks(self: *Client) void {
+            if (self.outlet.udp) |udp| udp.suspendTasks();
+        }
+
+        /// Starts it again, after the reload.
+        pub fn resumeTasks(self: *Client) !void {
+            if (self.outlet.udp) |udp| try udp.resumeTasks();
         }
 
         /// What happened since the last poll. Messages are decoded into `arena`, and
@@ -831,146 +1030,238 @@ fn ClientType(comptime P: type) type {
         pub fn poll(self: *Client, arena: Allocator) Allocator.Error![]Event {
             const io = self.io;
             self.events = .empty;
-            if (self.state == .closed) return self.events.items;
             const now = nowNs(io);
-
-            var items: [64]link.Item = undefined;
-            outer: while (true) {
-                const n = self.inbox.getUncancelable(io, &items, 0) catch 0;
-                if (n == 0) break;
-                for (items[0..n], 0..) |item, i| {
-                    self.handle(arena, item, now) catch |err| {
-                        for (items[i + 1 .. n]) |rest| rest.deinit(self.gpa);
-                        return err;
-                    };
-                    if (self.state == .closed) {
-                        for (items[i + 1 .. n]) |rest| rest.deinit(self.gpa);
-                        break :outer;
-                    }
+            if (self.phase != .closed) {
+                self.outlet.pump(io, now);
+                self.inbox.drain(io, &self.batch);
+                defer {
+                    for (self.batch.items) |d| self.gpa.free(d.data);
+                    self.batch.clearRetainingCapacity();
+                }
+                for (self.batch.items) |d| {
+                    if (!d.from.eql(self.server)) continue;
+                    try self.handle(arena, d, now);
+                    if (self.phase == .closed) break;
                 }
             }
 
-            switch (self.state) {
+            switch (self.phase) {
                 .closed => {},
-                .closing => if (now - self.closing_since > msToNs(self.config.close_timeout_ms)) {
-                    try self.finalize(arena);
-                },
-                .joining, .connected => if (now - self.last_received > msToNs(self.config.timeout_ms)) {
-                    self.beginClose(.timed_out, "server timed out");
-                } else if (self.state == .connected and
-                    now - self.last_ping >= msToNs(self.config.keepalive_ms))
+                .request, .response, .session, .connected => if (now - self.last_received >
+                    msToNs(self.config.timeout_ms))
                 {
-                    self.last_ping = now;
-                    self.sendControl(.{ .ping = @intCast(now) });
+                    const message = if (self.phase == .request or self.phase == .response)
+                        "the server didn't answer"
+                    else
+                        "the server timed out";
+                    self.closeWith(.timed_out, message, .tell, now);
+                } else if (self.phase == .request or self.phase == .response) {
+                    if (now - self.last_handshake >= msToNs(self.config.retry_ms)) self.sendHandshake(now);
+                } else {
+                    // ping fast at first, to learn the server's clock
+                    const interval = if (self.pongs < 8) msToNs(100) else msToNs(self.config.keepalive_ms);
+                    if (now - self.last_ping >= interval) {
+                        self.last_ping = now;
+                        self.queueControl(.{ .ping = @intCast(now) });
+                    }
+                    if (self.endpoint.ackDue()) self.flushEndpoint(now);
                 },
+            }
+
+            if (self.phase == .closed and !self.reported) {
+                self.reported = true;
+                const reason: DisconnectReason = .{
+                    .kind = self.reason.kind,
+                    .message = try arena.dupe(u8, self.reason.message),
+                };
+                try self.events.append(arena, .{ .disconnected = reason });
             }
             return self.events.items;
         }
 
-        fn handle(self: *Client, arena: Allocator, item: link.Item, now: i96) Allocator.Error!void {
-            switch (item.what) {
-                .connection => |c| c.destroy(),
-                .frame => |f| {
-                    defer self.gpa.free(f);
-                    if (self.state == .closing) return;
+        /// Sends what was queued since the last flush, and anything due again. Call
+        /// it at the end of every tick.
+        pub fn flush(self: *Client) void {
+            const now = nowNs(self.io);
+            if (self.phase == .session or self.phase == .connected) self.flushEndpoint(now);
+            self.outlet.pump(self.io, now);
+        }
+
+        fn flushEndpoint(self: *Client, now: i64) void {
+            self.endpoint.flush(now, P.id, self.session, ConnOut{
+                .outlet = &self.outlet,
+                .io = self.io,
+                .now = now,
+                .dest = self.server,
+            });
+        }
+
+        const Sink = struct {
+            client: *Client,
+            arena: Allocator,
+            now: i64,
+
+            pub fn message(s: Sink, delivery: Delivery, data: []const u8) error{ BadMessage, OutOfMemory }!void {
+                const self = s.client;
+                const msg = codec.decodeBytes(P.ToClient, data, s.arena) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.BadMessage,
+                };
+                if (self.phase == .closed) return;
+                switch (msg) {
+                    .game => |game| {
+                        if (self.phase != .connected) {
+                            // an unreliable message can overtake the accept
+                            if (delivery == .reliable) return error.BadMessage;
+                            return;
+                        }
+                        try self.events.append(s.arena, .{ .message = game });
+                    },
+                    .control => |c| switch (c) {
+                        .accepted => |client| {
+                            if (self.phase != .session) return error.BadMessage;
+                            self.phase = .connected;
+                            self.id = client;
+                            try self.events.append(s.arena, .{ .connected = client });
+                        },
+                        .pong => |pong| self.takePong(pong, s.now),
+                    },
+                }
+            }
+        };
+
+        fn handle(
+            self: *Client,
+            arena: Allocator,
+            d: socket.Datagram,
+            now: i64,
+        ) Allocator.Error!void {
+            const p = packet.parse(P.id, d.data) orelse return;
+            switch (p) {
+                .refused => |r| if (r.nonce == self.nonce and self.phase != .connected) {
+                    self.closeWith(reasonKind(r.reason), r.message, .quietly, now);
+                },
+                .challenge => |c| if (c.nonce == self.nonce and self.phase == .request) {
                     self.last_received = now;
-                    try self.handleFrame(arena, f, now);
+                    self.token = c.token;
+                    self.phase = .response;
+                    self.sendHandshake(now);
                 },
-                .ended => |end| {
-                    if (self.state != .closing) self.setReason(reasonFromEnd(end));
-                    try self.finalize(arena);
+                .session => |s| if (s.nonce == self.nonce and self.phase == .response) {
+                    self.last_received = now;
+                    self.session = s.session;
+                    self.phase = .session;
+                    self.last_ping = 0;
                 },
+                .payload => |payload| {
+                    if (self.session == 0 or payload.session != self.session) return;
+                    if (self.phase != .session and self.phase != .connected) return;
+                    self.last_received = now;
+                    const sink: Sink = .{ .client = self, .arena = arena, .now = now };
+                    self.endpoint.receive(now, payload, sink) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.MessageTooLong => self.closeWith(.protocol_error, "message too long", .tell, now),
+                        error.Malformed, error.BadMessage => self.closeWith(
+                            .protocol_error,
+                            "bad message from the server",
+                            .tell,
+                            now,
+                        ),
+                    };
+                },
+                .disconnect => |g| if (self.session != 0 and g.session == self.session) {
+                    self.closeWith(reasonKind(g.reason), g.message, .quietly, now);
+                },
+                // only clients send these
+                .connect_request, .response => {},
             }
         }
 
-        fn handleFrame(self: *Client, arena: Allocator, f: []const u8, now: i96) Allocator.Error!void {
-            const msg = codec.decodeBytes(P.ToClient, f, arena) catch |err| switch (err) {
+        fn takePong(self: *Client, pong: P.Pong, now: i64) void {
+            self.pongs +|= 1;
+            const rtt = now - @as(i64, @intCast(pong.client_time));
+            if (rtt < 0) return;
+            const sample: ClockSample = .{
+                .rtt = rtt,
+                .offset = @as(i64, @intCast(pong.server_time)) + @divTrunc(rtt, 2) - now,
+            };
+            self.clock[self.clock_next] = sample;
+            self.clock_next = (self.clock_next + 1) % self.clock.len;
+            self.clock_len = @min(self.clock_len + 1, self.clock.len);
+            // the quickest round trip is the one least delayed one way or the other
+            var best = self.clock[0];
+            for (self.clock[0..self.clock_len]) |c| if (c.rtt < best.rtt) {
+                best = c;
+            };
+            self.offset_ns = best.offset;
+        }
+
+        /// The server's clock (`Server.time`) now, estimated from pings: to place
+        /// snapshots in time, interpolating other players a little behind it.
+        pub fn serverTime(self: *const Client) ?i64 {
+            const offset = self.offset_ns orelse return null;
+            return nowNs(self.io) + offset;
+        }
+
+        /// Queues a message to the server, once connected, for the next `flush`.
+        pub fn send(self: *Client, delivery: Delivery, msg: P.ClientMsg) SendError!void {
+            if (self.phase != .connected) return error.NotConnected;
+            const data = try codec.encodeAlloc(self.gpa, P.ToServer{ .game = msg });
+            self.endpoint.queue(delivery, sequenceKey(P.ClientMsg, msg), data) catch |err| switch (err) {
+                error.TooMuchPending => self.closeWith(.too_slow, "can't send fast enough", .tell, nowNs(self.io)),
+                error.MessageTooLong => return error.MessageTooLong,
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return self.beginClose(.protocol_error, "bad message from the server"),
             };
-            switch (msg) {
-                .game => |game| {
-                    if (self.state != .connected)
-                        return self.beginClose(.protocol_error, "message before joining");
-                    try self.events.append(arena, .{ .message = game });
-                },
-                .control => |control| switch (control) {
-                    .accepted => |client| {
-                        if (self.state != .joining)
-                            return self.beginClose(.protocol_error, "accepted twice");
-                        self.state = .connected;
-                        self.id = client;
-                        try self.events.append(arena, .{ .connected = client });
-                    },
-                    .ping => |stamp| self.sendControl(.{ .pong = stamp }),
-                    .pong => |stamp| self.rtt_ns = now - @as(i96, stamp),
-                    .disconnect => |d| {
-                        // the server closes its end next
-                        self.setReason(.{ .kind = d.kind, .message = d.message });
-                        self.state = .closing;
-                        self.closing_since = now;
-                        self.link.finish();
-                    },
-                    .hello => return self.beginClose(.protocol_error, "unexpected message"),
-                },
-            }
         }
 
-        /// Sends a message to the server, once connected.
-        pub fn send(self: *Client, msg: P.ClientMsg) SendError!void {
-            if (self.state != .connected) return error.NotConnected;
-            const f = try codec.encodeAlloc(self.gpa, P.ToServer{ .game = msg });
-            if (f.len > self.config.max_frame_len) {
-                self.gpa.free(f);
-                return error.MessageTooLong;
-            }
-            if (!self.link.queue(f)) self.beginClose(.too_slow, "can't send fast enough");
-        }
-
-        /// The last round trip time measured to the server.
+        /// The smoothed round trip time to the server.
         pub fn roundTrip(self: *const Client) ?Io.Duration {
-            return .fromNanoseconds(self.rtt_ns orelse return null);
+            return .fromNanoseconds(self.endpoint.roundTrip() orelse return null);
         }
 
-        fn sendControl(self: *Client, control: P.Control(P.Hello)) void {
-            const f = codec.encodeAlloc(self.gpa, P.ToServer{ .control = control }) catch return;
-            if (!self.link.queue(f)) self.beginClose(.too_slow, "can't send fast enough");
+        /// Round trip, loss and bandwidth of the connection.
+        pub fn stats(self: *const Client) Stats {
+            return self.endpoint.stats();
         }
 
-        fn setReason(self: *Client, reason: DisconnectReason) void {
-            self.gpa.free(self.reason.message);
-            self.reason = .{
-                .kind = reason.kind,
-                .message = self.gpa.dupe(u8, reason.message) catch "",
+        /// Reliable bytes queued and not yet acked.
+        pub fn pendingBytes(self: *const Client) usize {
+            return self.endpoint.pending_bytes;
+        }
+
+        fn queueControl(self: *Client, control: P.ClientControl) void {
+            const data = codec.encodeAlloc(self.gpa, P.ToServer{ .control = control }) catch return;
+            self.endpoint.queue(.unreliable, 0, data) catch {};
+        }
+
+        fn sendHandshake(self: *Client, now: i64) void {
+            self.last_handshake = now;
+            const p: packet.Packet = switch (self.phase) {
+                .request => .{ .connect_request = .{ .version = P.version, .nonce = self.nonce } },
+                .response => .{ .response = .{ .nonce = self.nonce, .token = self.token, .join = self.join } },
+                else => return,
             };
+            sendPacket(&self.outlet, self.io, now, self.server, P.id, p);
         }
 
-        fn beginClose(self: *Client, kind: DisconnectReason.Kind, message: []const u8) void {
-            if (self.state == .closing or self.state == .closed) return;
-            self.setReason(.{ .kind = kind, .message = message });
-            const tell = codec.encodeAlloc(self.gpa, P.ToServer{
-                .control = .{ .disconnect = .{ .kind = kind, .message = message } },
-            }) catch null;
-            if (tell) |f| _ = self.link.queue(f);
-            self.state = .closing;
-            self.closing_since = nowNs(self.io);
-            self.link.finish();
-        }
-
-        fn finalize(self: *Client, arena: Allocator) Allocator.Error!void {
-            const reason: DisconnectReason = .{
-                .kind = self.reason.kind,
-                .message = try arena.dupe(u8, self.reason.message),
-            };
-            try self.events.append(arena, .{ .disconnected = reason });
-            self.release();
-        }
-
-        fn release(self: *Client) void {
-            self.link.stop();
+        fn closeWith(
+            self: *Client,
+            kind: DisconnectReason.Kind,
+            message: []const u8,
+            how: enum { tell, quietly },
+            now: i64,
+        ) void {
+            if (self.phase == .closed) return;
             self.gpa.free(self.reason.message);
-            self.reason = .{ .kind = self.reason.kind };
-            self.state = .closed;
+            self.reason = .{ .kind = kind, .message = self.gpa.dupe(u8, message) catch "" };
+            if (how == .tell and self.session != 0) {
+                for (0..3) |_| sendPacket(&self.outlet, self.io, now, self.server, P.id, .{ .disconnect = .{
+                    .session = self.session,
+                    .reason = @backingInt(kind),
+                    .message = truncateReason(message),
+                } });
+            }
+            self.phase = .closed;
         }
     };
 }

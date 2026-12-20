@@ -10,7 +10,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
-    // examples: `zig build run-server`, `run-client`, `run-echo`, `run-integrated`
+    // examples: `zig build run-server`, `run-client`, `run-echo`, `run-integrated`,
+    // `run-prediction`
     const examples = [_]struct { name: []const u8, path: []const u8, step: []const u8, desc: []const u8 }{
         .{
             .name = "chat_server",
@@ -28,13 +29,19 @@ pub fn build(b: *std.Build) void {
             .name = "echo",
             .path = "examples/echo.zig",
             .step = "run-echo",
-            .desc = "Run an echo server and client over TCP in one process",
+            .desc = "Run an echo server and client over UDP in one process",
         },
         .{
             .name = "integrated",
             .path = "examples/integrated.zig",
             .step = "run-integrated",
             .desc = "Run a server and a loopback client in one process, like single-player (args: [--lan])",
+        },
+        .{
+            .name = "prediction",
+            .path = "examples/prediction.zig",
+            .step = "run-prediction",
+            .desc = "Run client-side prediction and reconciliation over a simulated laggy link",
         },
     };
     for (examples) |example| {
